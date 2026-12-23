@@ -1,0 +1,33 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: edama-voice-companion <dev@local>
+Date: Thu, 24 Dec 2026 06:50:00 +0900
+Subject: [PATCH 2/2] webgpu: avoid unconditional hi-word overread in load_u32_at_src0
+
+When byte_offset is 4-byte aligned (shift == 0u), reading SRC0[word_idx + 1u]
+before select() accesses 1 u32 word past the end of an even-block-count
+18-byte quantized tensor (Q2_0, Q4_0, IQ4_NL). Matches the existing guard in
+load_k_u32_at().
+---
+ ggml/src/ggml-webgpu/wgsl-shaders/common_decls.tmpl | 6 ++++--
+ 1 file changed, 4 insertions(+), 2 deletions(-)
+
+diff --git a/ggml/src/ggml-webgpu/wgsl-shaders/common_decls.tmpl b/ggml/src/ggml-webgpu/wgsl-shaders/common_decls.tmpl
+index 000000000..111111111 100644
+--- a/ggml/src/ggml-webgpu/wgsl-shaders/common_decls.tmpl
++++ b/ggml/src/ggml-webgpu/wgsl-shaders/common_decls.tmpl
+@@ -66,9 +66,11 @@ fn load_u32_at_src0(byte_offset: u32) -> u32 {
+     let word_idx = byte_offset / 4u;
+     let shift = (byte_offset & 0x3u) * 8u;
+     let lo = SRC0[word_idx];
++    if (shift == 0u) {
++        return lo;
++    }
+     let hi = SRC0[word_idx + 1u];
+-    let shifted = (lo >> shift) | (hi << (32u - shift));
+-    return select(shifted, lo, shift == 0u);
++    return (lo >> shift) | (hi << (32u - shift));
+ }
+ 
+ fn load_f16_at_src0(byte_offset: u32) -> f16 {
+-- 
+2.45.0

@@ -1,0 +1,187 @@
+From a5c5a733d21310772137a74443ed55db75cd5343 Mon Sep 17 00:00:00 2001
+From: edama-voice-companion <dev@local>
+Date: Thu, 24 Dec 2026 08:07:21 +0900
+Subject: [PATCH] webgpu: add PTQ1_0 (ternary group-128) & Q2_0 MUL_MAT_ID
+ kernels
+
+---
+ ggml/src/ggml-webgpu/ggml-webgpu.cpp          |  2 +
+ .../wgsl-shaders/mul_mat_decls.tmpl           | 64 ++++++++++++++++
+ .../wgsl-shaders/mul_mat_vec_acc.tmpl         | 73 +++++++++++++++++++
+ 3 files changed, 139 insertions(+)
+
+diff --git a/ggml/src/ggml-webgpu/ggml-webgpu.cpp b/ggml/src/ggml-webgpu/ggml-webgpu.cpp
+index 983c89d..7c469a2 100644
+--- a/ggml/src/ggml-webgpu/ggml-webgpu.cpp
++++ b/ggml/src/ggml-webgpu/ggml-webgpu.cpp
+@@ -5303,6 +5303,8 @@ static bool ggml_backend_webgpu_device_supports_op(ggml_backend_dev_t dev, const
+                         case GGML_TYPE_F16:
+                         case GGML_TYPE_BF16:
+                         case GGML_TYPE_Q1_0:
++                        case GGML_TYPE_Q2_0:
++                        case GGML_TYPE_PTQ1_0:
+                         case GGML_TYPE_Q4_0:
+                         case GGML_TYPE_Q4_1:
+                         case GGML_TYPE_Q5_0:
+diff --git a/ggml/src/ggml-webgpu/wgsl-shaders/mul_mat_decls.tmpl b/ggml/src/ggml-webgpu/wgsl-shaders/mul_mat_decls.tmpl
+index 09f01da..f489ef5 100644
+--- a/ggml/src/ggml-webgpu/wgsl-shaders/mul_mat_decls.tmpl
++++ b/ggml/src/ggml-webgpu/wgsl-shaders/mul_mat_decls.tmpl
+@@ -140,6 +140,70 @@ fn init_shmem_src0(thread_id: u32, batch_offset: u32, offset_m: u32, k_outer: u3
+ }
+ #endif // INIT_SRC0_SHMEM_Q2_0
+ 
++#ifdef INIT_SRC0_SHMEM_PTQ1_0
++const BLOCK_SIZE = 128u;
++const BLOCK_SIZE_BYTES = 28u;
++const NQ = 16u;
++
++fn ptq_put4(word: u32, out: u32, stride: u32, pow0: u32, count: u32, d: f32) {
++    for (var j = 0u; j < 4u; j++) {
++        var q = (((word >> (8u * j)) & 255u) * pow0) & 255u;
++        for (var n = 0u; n < count; n++) {
++            q *= 3u;
++            shmem[out + j + n * stride] = f16((f32(q >> 8u) - 1.0) * d);
++            q &= 255u;
++        }
++    }
++}
++
++fn init_shmem_src0(thread_id: u32, batch_offset: u32, offset_m: u32, k_outer: u32) {
++    // Uniform quarter index within each 128-element PTQ1_0 block (TILE_K=32)
++    let s = (k_outer >> 5u) & 3u;
++
++    for (var i = thread_id * NQ; i < TILE_SRC0_SHMEM; i += TOTAL_WORKGROUP_SIZE * NQ) {
++        let r = i / TILE_K;
++        let h = (i % TILE_K) >> 4u;
++        let o = r * TILE_K;
++        let m = offset_m + r;
++
++        if (m >= params.m || k_outer >= params.k) {
++            for (var j = 0u; j < NQ; j++) {
++                shmem[i + j] = f16(0.0);
++            }
++            continue;
++        }
++
++        // 28 bytes/block = 7 aligned u32 words: w0..w3=qs[0..15], w4..w5=qs[16..23], w6={qh[0..1], f16 d}
++        let p = 7u * (batch_offset + m * params.stride_01 + (k_outer >> 7u));
++        let w6 = SRC0[p + 6u];
++        let d = unpack2x16float(w6).y;
++
++        if (s < 3u) {
++            let pow0 = select(select(1u, 9u, s == 1u), 81u, s == 2u);
++            let count = select(2u, 1u, s == 2u);
++            for (var j = 0u; j < 2u; j++) {
++                ptq_put4(SRC0[p + 2u * h + j], o + 8u * h + 4u * j, 16u, pow0, count, d);
++            }
++        }
++
++        if (s == 2u) {
++            ptq_put4(SRC0[p + 4u + h], o + 16u + 4u * h, 8u, 1u, 2u, d);
++        }
++
++        if (s == 3u) {
++            ptq_put4(SRC0[p + 4u + h], o + 4u * h, 8u, 9u, 3u, d);
++
++            var q = (w6 >> (8u * h)) & 255u;
++            for (var n = 0u; n < 4u; n++) {
++                q *= 3u;
++                shmem[o + 24u + h + 2u * n] = f16((f32(q >> 8u) - 1.0) * d);
++                q &= 255u;
++            }
++        }
++    }
++}
++#endif // INIT_SRC0_SHMEM_PTQ1_0
++
+ // legacy-quants
+ #if defined(INIT_SRC0_SHMEM_Q4_0) || defined(INIT_SRC0_SHMEM_Q4_1) || defined(INIT_SRC0_SHMEM_Q5_0) || defined(INIT_SRC0_SHMEM_Q5_1) || defined(INIT_SRC0_SHMEM_Q8_0) || defined(INIT_SRC0_SHMEM_Q8_1) || defined(INIT_SRC0_SHMEM_MXFP4)
+ const BLOCK_SIZE = 32u;
+diff --git a/ggml/src/ggml-webgpu/wgsl-shaders/mul_mat_vec_acc.tmpl b/ggml/src/ggml-webgpu/wgsl-shaders/mul_mat_vec_acc.tmpl
+index 2c116aa..3397128 100644
+--- a/ggml/src/ggml-webgpu/wgsl-shaders/mul_mat_vec_acc.tmpl
++++ b/ggml/src/ggml-webgpu/wgsl-shaders/mul_mat_vec_acc.tmpl
+@@ -159,6 +159,79 @@ fn accumulate_vec_dot(thread_id: u32, row_base: u32, src0_batch_offset: u32, src
+ }
+ #endif
+ 
++#ifdef MUL_ACC_PTQ1_0
++#define BLOCK_SIZE 128
++#define BLOCK_SIZE_BYTES 28
++fn accumulate_vec_dot(thread_id: u32, row_base: u32, src0_batch_offset: u32, src1_idx_base: u32) -> array<array<f32, OUTPUTS_PER_WG>, NUM_COLS> {
++    var acc: array<array<f32, OUTPUTS_PER_WG>, NUM_COLS>;
++    let nb = params.k >> 7u;
++
++    // 26 independent packed-byte tasks/block scheduled stage-major:
++    //   [0, 16*nb): stage-16 (5 trits/B, stride 16)
++    //   [16*nb, 24*nb): stage-8 (5 trits/B, stride 8)
++    //   [24*nb, 26*nb): tail qh (4 trits/B, stride 2)
++    for (var t = thread_id; t < 26u * nb; t += WG_SIZE) {
++        var b = t >> 4u;
++        var j = t & 15u;
++        var first = j;
++        var dx = 16u;
++
++        if (t >= 24u * nb) {
++            let u = t - 24u * nb;
++            b = u >> 1u;
++            j = 24u + (u & 1u);
++            first = 120u + (u & 1u);
++            dx = 2u;
++        } else if (t >= 16u * nb) {
++            let u = t - 16u * nb;
++            b = u >> 3u;
++            j = 16u + (u & 7u);
++            first = 80u + (u & 7u);
++            dx = 8u;
++        }
++
++        let tail = j >= 24u;
++        let xb = src1_idx_base + 128u * b + first;
++
++        var x: array<vec4<f32>, NUM_COLS>;
++        var x4: array<f32, NUM_COLS>;
++        for (var col = 0u; col < NUM_COLS; col++) {
++            let a = xb + col * params.stride_11;
++            x[col] = vec4<f32>(
++                f32(SRC1[a]),
++                f32(SRC1[a + dx]),
++                f32(SRC1[a + 2u * dx]),
++                f32(SRC1[a + 3u * dx])
++            );
++            if (!tail) {
++                x4[col] = f32(SRC1[a + 4u * dx]);
++            }
++        }
++
++        for (var row = 0u; row < OUTPUTS_PER_WG; row++) {
++            let m = row_base + row;
++            if (m >= params.m) {
++                continue;
++            }
++
++            let p = 7u * (src0_batch_offset + m * params.stride_01 + b);
++            let w6 = SRC0[p + 6u];
++            let d = unpack2x16float(w6).y;
++            let word = select(SRC0[p + (j >> 2u)], w6, tail);
++            let q = (word >> ((j & 3u) * 8u)) & 255u;
++            let rot = (vec4<u32>(q) * vec4<u32>(1u, 3u, 9u, 27u)) & vec4<u32>(255u);
++            let v = vec4<f32>((rot * 3u) >> vec4<u32>(8u)) - vec4<f32>(1.0);
++            let v4 = select(f32((((q * 81u) & 255u) * 3u) >> 8u) - 1.0, 0.0, tail);
++
++            for (var col = 0u; col < NUM_COLS; col++) {
++                acc[col][row] += d * (dot(v, x[col]) + select(v4 * x4[col], 0.0, tail));
++            }
++        }
++    }
++    return acc;
++}
++#endif
++
+ #ifdef MUL_ACC_Q4_0
+ #define BLOCK_SIZE 32
+ #define BLOCK_SIZE_BYTES 18
+-- 
+2.56.1
+

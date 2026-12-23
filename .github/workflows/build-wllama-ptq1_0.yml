@@ -1,0 +1,88 @@
+name: Build wllama 4.1.0 (PTQ1_0 + Q2_0 WebGPU MUL_MAT_ID)
+
+on:
+  push:
+    branches:
+      - feat/webgpu-ptq1_0-q2_0
+  workflow_dispatch:
+    inputs:
+      apply_oob_guard:
+        description: "Also apply load_u32_at_src0 OOB guard (for Q2_0/IQ4_NL)"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  build-wllama-ptq1_0:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout branch (based on wllama 4.1.0, recursive submodules)
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Verify pinned llama.cpp submodule (08c00f2)
+        id: sub
+        run: |
+          SHA="$(git -C llama.cpp rev-parse HEAD)"
+          echo "llama.cpp SHA: $SHA"
+          case "$SHA" in
+            08c00f2*) ;;
+            *) echo "ERROR: expected llama.cpp 08c00f2*, got $SHA" >&2; exit 1 ;;
+          esac
+          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
+
+      - name: Apply PTQ1_0 + Q2_0 WebGPU patches
+        id: patch
+        run: |
+          git -C llama.cpp apply --check "${GITHUB_WORKSPACE}/patches/0001-webgpu-add-ptq1_0-and-q2_0-mul_mat_id.patch"
+          git -C llama.cpp apply "${GITHUB_WORKSPACE}/patches/0001-webgpu-add-ptq1_0-and-q2_0-mul_mat_id.patch"
+          if [ "${{ inputs.apply_oob_guard != false }}" = "true" ]; then
+            git -C llama.cpp apply --check "${GITHUB_WORKSPACE}/patches/0002-webgpu-guard-load_u32_at_src0-oob.patch"
+            git -C llama.cpp apply "${GITHUB_WORKSPACE}/patches/0002-webgpu-guard-load_u32_at_src0-oob.patch"
+          fi
+          git -C llama.cpp diff -- ggml/src/ggml-webgpu/ggml-webgpu.cpp | grep -q '+                        case GGML_TYPE_PTQ1_0:'
+          PATCH_HASH="$(git -C llama.cpp diff | sha256sum | cut -c1-12)"
+          echo "patch_hash=$PATCH_HASH" >> "$GITHUB_OUTPUT"
+          git -C llama.cpp diff --stat
+
+      - name: Cache ccache (keyed by submodule + patch hash)
+        uses: actions/cache@v4
+        with:
+          path: .ccache
+          key: ccache-ptq1-${{ runner.os }}-${{ steps.sub.outputs.sha }}-${{ steps.patch.outputs.patch_hash }}
+          restore-keys: |
+            ccache-ptq1-${{ runner.os }}-${{ steps.sub.outputs.sha }}-
+
+      - name: Setup Node 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Build WASM (SKIP_COMPAT=1, JSPI + WebGPU) & ESM bundle
+        run: |
+          SKIP_COMPAT=1 ./scripts/build_wasm.sh
+          npm ci --include=dev
+          node scripts/check_wasm_version.js
+          npm run build
+
+      - name: Write manifest & SHA-256 checksums
+        run: |
+          {
+            echo "wllama_ref=4.1.0"
+            echo "llamacpp_sha=${{ steps.sub.outputs.sha }}"
+            echo "patch_hash=${{ steps.patch.outputs.patch_hash }}"
+            echo "apply_oob_guard=${{ inputs.apply_oob_guard }}"
+          } > esm/BUILD_MANIFEST.txt
+          (cd esm && find . -type f ! -name 'SHA256SUMS.txt' | sort | xargs sha256sum > SHA256SUMS.txt)
+          cat esm/BUILD_MANIFEST.txt
+
+      - name: Upload full esm/ artifact (includes esm/wasm/wllama.wasm)
+        uses: actions/upload-artifact@v4
+        with:
+          name: wllama-4.1.0-ptq1_0-esm-${{ steps.patch.outputs.patch_hash }}
+          path: esm/
+          retention-days: 30
